@@ -17,6 +17,13 @@ audio lives: a **listen-only recorder** (tag `v1.8.0-pv2.1`). Nothing else diffe
   `piwoRecorderStatus`, `piwoRecorderMute {muted}`. The original package answers "not implemented" to them, so an app
   can tell whether the recorder is there.
 
+## Versions
+- `v1.8.0-pv2.1` (2026-12-30): the recorder.
+- `v1.8.0-pv2.2` (2026-12-31): the guest's voice was missing from the video on iPhone. Both recorders kept the rate of
+  the FIRST sound they got and threw away (uncounted) every later chunk with another rate. Now both files are a fixed
+  48 kHz; a chunk at another rate is converted (linear, the fraction carried between chunks: no drift) and counted
+  (`micConverted`, `othersConverted`, `othersChunks`, `othersInRate` in the status).
+
 ## What it never does
 It does not change the audio session, the audio module's settings, what is sent, what is played, or the delay.
 

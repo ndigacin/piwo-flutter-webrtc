@@ -128,12 +128,17 @@ public final class PiwoLiveRecorder {
 
   /** A mono 16-bit WAV file written as it goes; [t0] = the session's start, so silence fills where no sound came. */
   static final class Wav {
+    /** v1.8.0-pv2.2 (Nic 2026-12-31, the guest missing from the video): ONE fixed rate for the file. */
+    static final int OUT_RATE = 48000;
     final RandomAccessFile f;
     final long t0;
-    int rate;
+    final int rate = OUT_RATE;
     long frames; // written
     long lastHeader, lastSync;
-    byte[] tmp = new byte[48000];
+    byte[] tmp = new byte[48000 * 2];
+    long chunks, converted; // chunks written; of them, converted from another rate
+    int lastInRate;
+    double carry; // the fraction of an output sample carried to the next converted chunk
 
     Wav(String path, long t0) throws Exception {
       final File file = new File(path);
@@ -146,20 +151,45 @@ public final class PiwoLiveRecorder {
     }
 
     void chunk(short[] buf, long from, int n, int chunkRate, long tNanos, boolean silent) throws Exception {
-      if (rate == 0) rate = chunkRate;
-      if (chunkRate != rate) return; // (never seen: the audio module keeps its rate) — not mixed into the file
+      if (n <= 0 || chunkRate < 8000 || chunkRate > 192000) return;
+      // a chunk at another rate (iPhone: the playback side changes rate when a guest comes on stage) is converted to
+      // 48 kHz — before: thrown away, so the guests were missing from the video
+      final int out;
+      if (chunkRate == rate) {
+        out = n;
+      } else {
+        final double exact = (double) n * rate / chunkRate + carry;
+        out = (int) Math.floor(exact);
+        carry = exact - out;
+        converted++;
+        lastInRate = chunkRate;
+      }
+      chunks++;
+      if (out <= 0) return;
       // where this chunk starts on the session's clock; more than 250 ms behind (no guest yet, a call, the phone busy) →
       // the missing time as silence. (A short delay of the audio thread is not a gap: nothing is added for it.)
-      final long expected = (long) ((tNanos - t0) / 1e9 * rate) - n;
+      final long expected = (long) ((tNanos - t0) / 1e9 * rate) - out;
       if (expected - frames > rate / 4) zeros(expected - frames);
-      ensure(n * 2);
-      for (int k = 0; k < n; k++) {
-        final short v = silent ? 0 : buf[(int) ((from + k) % Ring.CAP)];
+      ensure(out * 2);
+      for (int k = 0; k < out; k++) {
+        short v = 0;
+        if (!silent) {
+          if (out == n) {
+            v = buf[(int) ((from + k) % Ring.CAP)];
+          } else {
+            final double pos = (double) k * n / out;
+            final int i0 = (int) pos;
+            final int i1 = Math.min(i0 + 1, n - 1);
+            final double fr = pos - i0;
+            final short a = buf[(int) ((from + i0) % Ring.CAP)], b = buf[(int) ((from + i1) % Ring.CAP)];
+            v = (short) Math.round(a + (b - a) * fr);
+          }
+        }
         tmp[k * 2] = (byte) v;
         tmp[k * 2 + 1] = (byte) (v >> 8);
       }
-      f.write(tmp, 0, n * 2);
-      frames += n;
+      f.write(tmp, 0, out * 2);
+      frames += out;
     }
 
     void zeros(long count) throws Exception {
@@ -182,7 +212,7 @@ public final class PiwoLiveRecorder {
       if (!force && now - lastHeader < 1000) return;
       lastHeader = now;
       final long pos = f.getFilePointer();
-      final int r = rate == 0 ? 48000 : rate;
+      final int r = rate;
       final long data = frames * 2;
       final byte[] h = new byte[44];
       put(h, 0, "RIFF");
@@ -318,6 +348,11 @@ public final class PiwoLiveRecorder {
       m.put("othersFrames", playWav == null ? 0 : playWav.frames);
       m.put("micRate", micWav == null ? 0 : micWav.rate);
       m.put("othersRate", playWav == null ? 0 : playWav.rate);
+      // v1.8.0-pv2.2: what came at another rate (converted, never dropped)
+      m.put("micConverted", micWav == null ? 0 : micWav.converted);
+      m.put("othersConverted", playWav == null ? 0 : playWav.converted);
+      m.put("othersChunks", playWav == null ? 0 : playWav.chunks);
+      m.put("othersInRate", playWav == null ? 0 : playWav.lastInRate);
       m.put("micSamplesIn", mic.w);
       m.put("othersSamplesIn", play.w);
       m.put("dropped", mic.dropped + play.dropped);

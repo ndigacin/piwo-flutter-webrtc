@@ -12,6 +12,7 @@
 // keep the live's time; the header is brought up to date every second and the file forced to disk every 5 seconds.
 #import "PiwoLiveRecorder.h"
 #import <mach/mach_time.h>
+#import <math.h>
 #import <stdatomic.h>
 #import <stdio.h>
 #import <unistd.h>
@@ -38,12 +39,18 @@ static uint64_t piwoNowNanos(void) {
 }
 
 // ---- a mono 16-bit WAV written as it goes --------------------------------------------------------------------------
+// v1.8.0-pv2.2 (Nic 2026-12-31, the guest missing from the video): ONE fixed rate for the file; a chunk at another rate
+// (the playback side changes rate when a guest comes on stage) is converted, never thrown away.
+#define PIWO_OUT_RATE 48000
 typedef struct {
   FILE* f;
   uint64_t t0;
   int rate;
   int64_t frames;
   uint64_t lastHeader, lastSync;
+  int64_t chunks, converted;
+  int lastInRate;
+  double carry;  // the fraction of an output sample carried to the next converted chunk
 } PiwoWav;
 
 static void piwoLe32(uint8_t* h, int o, uint32_t v) {
@@ -55,7 +62,7 @@ static void piwoHeader(PiwoWav* w, BOOL force) {
   uint64_t now = piwoNowNanos();
   if (!force && now - w->lastHeader < 1000000000ULL) return;
   w->lastHeader = now;
-  uint32_t rate = w->rate > 0 ? (uint32_t)w->rate : 48000;
+  uint32_t rate = w->rate > 0 ? (uint32_t)w->rate : PIWO_OUT_RATE;
   uint32_t data = (uint32_t)(w->frames * 2);
   uint8_t h[44] = {0};
   memcpy(h, "RIFF", 4); piwoLe32(h, 4, 36 + data); memcpy(h + 8, "WAVE", 4); memcpy(h + 12, "fmt ", 4);
@@ -87,20 +94,42 @@ static void piwoDrain(PiwoRing* ring, PiwoWav* w) {
   uint64_t end = atomic_load_explicit(&ring->cw, memory_order_acquire);
   uint64_t c = atomic_load_explicit(&ring->cr, memory_order_relaxed);
   uint64_t s = atomic_load_explicit(&ring->r, memory_order_relaxed);
-  static int16_t tmp[48000];
+  static int16_t tmp[48000 * 2];
+  w->rate = PIWO_OUT_RATE;
   while (c < end) {
     int ci = (int)(c % PIWO_CHUNKS);
     int n = ring->chunkN[ci];
     int rate = ring->chunkRate[ci];
-    if (w->rate == 0) w->rate = rate;
-    if (rate == w->rate && n > 0 && n <= 48000) {
-      // where this chunk starts on the session's clock; more than 250 ms behind → the missing time as silence
-      int64_t expected = (int64_t)((double)(ring->chunkT[ci] - w->t0) / 1e9 * rate) - n;
-      if (expected - w->frames > rate / 4) piwoZeros(w, expected - w->frames);
-      BOOL silent = ring->chunkMute[ci] != 0;
-      for (int k = 0; k < n; k++) tmp[k] = silent ? 0 : ring->buf[(s + k) % PIWO_CAP];
-      fwrite(tmp, 2, (size_t)n, w->f);
-      w->frames += n;
+    if (n > 0 && n <= 48000 && rate >= 8000 && rate <= 192000) {
+      int out;
+      if (rate == w->rate) {
+        out = n;
+      } else {
+        double exact = (double)n * w->rate / rate + w->carry;
+        out = (int)floor(exact);
+        w->carry = exact - out;
+        w->converted++;
+        w->lastInRate = rate;
+      }
+      w->chunks++;
+      if (out > 0 && out <= 48000 * 2) {
+        // where this chunk starts on the session's clock; more than 250 ms behind → the missing time as silence
+        int64_t expected = (int64_t)((double)(ring->chunkT[ci] - w->t0) / 1e9 * w->rate) - out;
+        if (expected - w->frames > w->rate / 4) piwoZeros(w, expected - w->frames);
+        BOOL silent = ring->chunkMute[ci] != 0;
+        for (int k = 0; k < out; k++) {
+          if (silent) { tmp[k] = 0; continue; }
+          if (out == n) { tmp[k] = ring->buf[(s + k) % PIWO_CAP]; continue; }
+          double pos = (double)k * n / out;
+          int i0 = (int)pos;
+          int i1 = i0 + 1 < n ? i0 + 1 : n - 1;
+          double fr = pos - i0;
+          int16_t a = ring->buf[(s + i0) % PIWO_CAP], b = ring->buf[(s + i1) % PIWO_CAP];
+          tmp[k] = (int16_t)lrint(a + (b - a) * fr);
+        }
+        fwrite(tmp, 2, (size_t)out, w->f);
+        w->frames += out;
+      }
     }
     s += n;
     c++;
@@ -171,6 +200,11 @@ static BOOL piwoOpen(PiwoWav* w, NSString* path, uint64_t t0) {
   m[@"othersFrames"] = @(x->playWav.frames);
   m[@"micRate"] = @(x->micWav.rate);
   m[@"othersRate"] = @(x->playWav.rate);
+  // v1.8.0-pv2.2: what came at another rate (converted, never dropped)
+  m[@"micConverted"] = @(x->micWav.converted);
+  m[@"othersConverted"] = @(x->playWav.converted);
+  m[@"othersChunks"] = @(x->playWav.chunks);
+  m[@"othersInRate"] = @(x->playWav.lastInRate);
   m[@"micSamplesIn"] = @(atomic_load(&x->mic->w));
   m[@"othersSamplesIn"] = @(atomic_load(&x->play->w));
   m[@"dropped"] = @(atomic_load(&x->mic->dropped) + atomic_load(&x->play->dropped));
