@@ -937,6 +937,38 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
       case "piwoRecorderStatus":
         result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.status());
         break;
+      case "piwoRecorderRotate": {
+        // v1.8.0-pv2.3 (off the main thread: the finished files are closed)
+        final String micPath = call.argument("mic");
+        final String othersPath = call.argument("others");
+        new Thread(new Runnable() {
+          @Override
+          public void run() {
+            try {
+              result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.rotate(micPath, othersPath));
+            } catch (Exception e) {
+              result.error("piwoRecorderRotate", String.valueOf(e), null);
+            }
+          }
+        }, "PiwoLiveRecorderRotate").start();
+        break;
+      }
+      case "piwoFreeBytes": {
+        final String path = call.argument("path");
+        result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.freeBytes(path == null ? "/" : path));
+        break;
+      }
+      case "piwoCallVolume": {
+        // v1.8.0-pv2.3: the call volume follows the media volume on stage (given back on leaving)
+        Boolean match = call.argument("match");
+        Integer saved = call.argument("saved");
+        Integer expect = call.argument("expect");
+        result.success(piwoCallVolume(match != null && match, saved, expect));
+        break;
+      }
+      case "piwoAudioState":
+        result.success(piwoAudioState());
+        break;
       case "piwoRecorderMute": {
         Boolean muted = call.argument("muted");
         com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.setMicMuted(muted != null && muted);
@@ -1784,6 +1816,67 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   @Override
   public Activity getActivity() {
     return activity;
+  }
+
+  // ---- Piwo v1.8.0-pv2.3: the stage's volume (Nic 2026-12-31) ----
+  private int piwoSavedCallVolume = -1;
+
+  // 'saved' + 'expect' (match:false only): the app was closed on stage — the member's own call volume the app kept
+  // ('saved') is given back at the next opening, unless the member changed the call volume since ('expect' = the level
+  // the stage had set).
+  private Map<String, Object> piwoCallVolume(boolean match, Integer saved, Integer expect) {
+    final Map<String, Object> m = new HashMap<>();
+    try {
+      final AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+      final int music = am.getStreamVolume(AudioManager.STREAM_MUSIC), musicMax = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+      final int callNow = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL), callMax = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+      m.put("musicBefore", music);
+      m.put("callBefore", callNow);
+      if (match) {
+        if (piwoSavedCallVolume < 0) piwoSavedCallVolume = callNow;
+        final int want = Math.max(1, Math.min(callMax, (int) Math.round(musicMax == 0 ? callNow : (double) music * callMax / musicMax)));
+        if (want != callNow) am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, want, 0);
+      } else if (piwoSavedCallVolume >= 0) {
+        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, Math.min(callMax, piwoSavedCallVolume), 0);
+        piwoSavedCallVolume = -1;
+      } else if (saved != null && saved >= 0) {
+        if (expect == null || expect == callNow) {
+          am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, Math.max(1, Math.min(callMax, saved)), 0);
+        } else {
+          m.put("skipped", true); // the member changed the call volume since: theirs stays
+        }
+      }
+      m.put("callAfter", am.getStreamVolume(AudioManager.STREAM_VOICE_CALL));
+    } catch (Throwable e) {
+      m.put("error", String.valueOf(e));
+    }
+    return m;
+  }
+
+  private Map<String, Object> piwoAudioState() {
+    final Map<String, Object> m = new HashMap<>();
+    try {
+      final AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+      m.put("mode", am.getMode());
+      m.put("music", am.getStreamVolume(AudioManager.STREAM_MUSIC));
+      m.put("musicMax", am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+      m.put("call", am.getStreamVolume(AudioManager.STREAM_VOICE_CALL));
+      m.put("callMax", am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL));
+      m.put("speaker", am.isSpeakerphoneOn());
+      m.put("sco", am.isBluetoothScoOn());
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        final AudioDeviceInfo d = am.getCommunicationDevice();
+        m.put("commDevice", d == null ? -1 : d.getType());
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        final java.util.ArrayList<Integer> outs = new java.util.ArrayList<>();
+        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) outs.add(d.getType());
+        m.put("outputs", outs);
+      }
+    } catch (Throwable e) {
+      m.put("error", String.valueOf(e));
+    }
+    return m;
   }
 
   @Nullable

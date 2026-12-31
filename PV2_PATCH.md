@@ -24,8 +24,18 @@ audio lives: a **listen-only recorder** (tag `v1.8.0-pv2.1`). Nothing else diffe
   48 kHz; a chunk at another rate is converted (linear, the fraction carried between chunks: no drift) and counted
   (`micConverted`, `othersConverted`, `othersChunks`, `othersInRate` in the status).
 
+- `v1.8.0-pv2.3` (2026-12-31, recorder step 2): `piwoRecorderRotate {mic, others}` switches to new files with no
+  sample lost (5-minute pieces compressed during the live), `piwoFreeBytes {path}` and `freeBytes` in the status
+  (Android StatFs, iPhone "available for important usage"). Recorder VERSION 2. `micGaps` / `othersGaps` in the
+  status: the first 30 places filled with silence, `[atMs, lenMs]`.
+  Also (Nic, the guest's volume on stage): `piwoCallVolume {match}` (Android only) — `match: true` sets the CALL volume
+  (STREAM_VOICE_CALL, used in call mode on stage) to the media volume's level and keeps the old one; `match: false`
+  gives the old one back. `piwoAudioState` (Android + iPhone, diagnostics only): volumes, mode, speaker / Bluetooth,
+  output devices (iPhone: outputVolume, category, mode, options, route ports).
+
 ## What it never does
-It does not change the audio session, the audio module's settings, what is sent, what is played, or the delay.
+It does not change the audio session, the audio module's settings, what is sent, what is played, or the delay
+(the one exception, asked by Nic 2026-12-31: `piwoCallVolume` changes the phone's call VOLUME on stage, nothing else).
 
 ## The way back
 In the app's dependencies: `flutter_webrtc: 1.8.0` instead of this repository. Piwo's app then hides Record by itself.

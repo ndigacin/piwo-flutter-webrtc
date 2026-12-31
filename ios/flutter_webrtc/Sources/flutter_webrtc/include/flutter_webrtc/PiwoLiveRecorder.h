@@ -22,6 +22,12 @@ NS_ASSUME_NONNULL_BEGIN
                              muted:(BOOL)muted
                              error:(NSString* _Nullable* _Nullable)error;
 - (NSDictionary*)stop;
+/// v1.8.0-pv2.3: the next piece — the current files are finished and these begin, with no sample lost.
+- (nullable NSDictionary*)rotateMic:(NSString*)micPath
+                             others:(NSString*)othersPath
+                              error:(NSString* _Nullable* _Nullable)error;
+/// v1.8.0-pv2.3: free bytes where [path] is (what the phone can give an app), -1 when it can't be read.
++ (long long)freeBytesAt:(NSString*)path;
 - (NSDictionary*)status;
 - (void)setMicMuted:(BOOL)muted;
 

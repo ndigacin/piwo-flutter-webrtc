@@ -19,7 +19,7 @@
 
 #define PIWO_CAP (48000 * 20)  // 20 s of mono samples
 #define PIWO_CHUNKS 4096
-static const int kPiwoRecorderVersion = 1;
+static const int kPiwoRecorderVersion = 2;  // v1.8.0-pv2.3: rotate + free space
 
 typedef struct {
   int16_t buf[PIWO_CAP];
@@ -51,6 +51,8 @@ typedef struct {
   int64_t chunks, converted;
   int lastInRate;
   double carry;  // the fraction of an output sample carried to the next converted chunk
+  int gapCount;  // v1.8.0-pv2.3: gaps filled with silence, first 30 noted [atMs, lenMs]
+  int64_t gapAt[30], gapLen[30];
 } PiwoWav;
 
 static void piwoLe32(uint8_t* h, int o, uint32_t v) {
@@ -115,7 +117,14 @@ static void piwoDrain(PiwoRing* ring, PiwoWav* w) {
       if (out > 0 && out <= 48000 * 2) {
         // where this chunk starts on the session's clock; more than 250 ms behind → the missing time as silence
         int64_t expected = (int64_t)((double)(ring->chunkT[ci] - w->t0) / 1e9 * w->rate) - out;
-        if (expected - w->frames > w->rate / 4) piwoZeros(w, expected - w->frames);
+        if (expected - w->frames > w->rate / 4) {
+          if (w->gapCount < 30) {
+            w->gapAt[w->gapCount] = w->frames * 1000 / w->rate;
+            w->gapLen[w->gapCount] = (expected - w->frames) * 1000 / w->rate;
+            w->gapCount++;
+          }
+          piwoZeros(w, expected - w->frames);
+        }
         BOOL silent = ring->chunkMute[ci] != 0;
         for (int k = 0; k < out; k++) {
           if (silent) { tmp[k] = 0; continue; }
@@ -145,6 +154,7 @@ static void piwoDrain(PiwoRing* ring, PiwoWav* w) {
   PiwoRing* play;
   PiwoWav micWav, playWav;
   _Atomic bool muted;
+  NSString* micPath;  // v1.8.0-pv2.3: where the free space is read
 }
 @end
 @implementation PiwoRecorderSession
@@ -193,6 +203,12 @@ static BOOL piwoOpen(PiwoWav* w, NSString* path, uint64_t t0) {
   return YES;
 }
 
+static NSArray* piwoGapList(PiwoWav* w) {
+  NSMutableArray* a = [NSMutableArray array];
+  for (int i = 0; i < w->gapCount && i < 30; i++) [a addObject:@[ @(w->gapAt[i]), @(w->gapLen[i]) ]];
+  return a;
+}
+
 - (NSDictionary*)statsOf:(PiwoRecorderSession*)x active:(BOOL)active {
   NSMutableDictionary* m = [@{@"version" : @(kPiwoRecorderVersion), @"active" : @(active)} mutableCopy];
   if (!x) return m;
@@ -205,11 +221,64 @@ static BOOL piwoOpen(PiwoWav* w, NSString* path, uint64_t t0) {
   m[@"othersConverted"] = @(x->playWav.converted);
   m[@"othersChunks"] = @(x->playWav.chunks);
   m[@"othersInRate"] = @(x->playWav.lastInRate);
+  m[@"micGaps"] = piwoGapList(&x->micWav);
+  m[@"othersGaps"] = piwoGapList(&x->playWav);
   m[@"micSamplesIn"] = @(atomic_load(&x->mic->w));
   m[@"othersSamplesIn"] = @(atomic_load(&x->play->w));
   m[@"dropped"] = @(atomic_load(&x->mic->dropped) + atomic_load(&x->play->dropped));
   m[@"muted"] = @(atomic_load(&x->muted));
+  if (x->micPath) m[@"freeBytes"] = @([PiwoLiveRecorder freeBytesAt:x->micPath]);
   return m;
+}
+
++ (long long)freeBytesAt:(NSString*)path {
+  NSString* p = path;
+  NSFileManager* fm = [NSFileManager defaultManager];
+  while (p.length > 1 && ![fm fileExistsAtPath:p]) p = [p stringByDeletingLastPathComponent];
+  NSURL* url = [NSURL fileURLWithPath:p.length ? p : NSHomeDirectory()];
+  if (@available(iOS 11.0, macOS 10.13, *)) {
+    NSDictionary* v = [url resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey ] error:nil];
+    NSNumber* n = v[NSURLVolumeAvailableCapacityForImportantUsageKey];
+    if (n && n.longLongValue > 0) return n.longLongValue;
+  }
+  NSDictionary* a = [fm attributesOfFileSystemForPath:p error:nil];
+  NSNumber* f = a[NSFileSystemFreeSize];
+  return f ? f.longLongValue : -1;
+}
+
+- (nullable NSDictionary*)rotateMic:(NSString*)micPath
+                             others:(NSString*)othersPath
+                              error:(NSString* _Nullable* _Nullable)error {
+  void* raw = atomic_load_explicit(&gSession, memory_order_acquire);
+  if (!raw) {
+    if (error) *error = @"not recording";
+    return nil;
+  }
+  PiwoRecorderSession* x = (__bridge PiwoRecorderSession*)raw;
+  __block NSDictionary* closed = nil;
+  __block NSString* fail = nil;
+  dispatch_sync(_queue, ^{
+    piwoDrain(x->mic, &x->micWav);
+    piwoDrain(x->play, &x->playWav);
+    PiwoWav nextMic, nextPlay;
+    uint64_t t = piwoNowNanos();
+    if (!piwoOpen(&nextMic, micPath, t) || !piwoOpen(&nextPlay, othersPath, t)) {
+      if (nextMic.f) fclose(nextMic.f);
+      fail = @"cannot open the next files";
+      return;
+    }
+    closed = @{@"version" : @(kPiwoRecorderVersion), @"micFrames" : @(x->micWav.frames), @"othersFrames" : @(x->playWav.frames),
+               @"micRate" : @(x->micWav.rate > 0 ? x->micWav.rate : PIWO_OUT_RATE), @"othersRate" : @(x->playWav.rate > 0 ? x->playWav.rate : PIWO_OUT_RATE)};
+    piwoHeader(&x->micWav, YES);
+    piwoHeader(&x->playWav, YES);
+    fclose(x->micWav.f);
+    fclose(x->playWav.f);
+    x->micWav = nextMic;
+    x->playWav = nextPlay;
+    x->micPath = micPath;
+  });
+  if (!closed && error) *error = fail ?: @"failed";
+  return closed;
 }
 
 - (nullable NSDictionary*)startMic:(NSString*)micPath
@@ -230,6 +299,7 @@ static BOOL piwoOpen(PiwoWav* w, NSString* path, uint64_t t0) {
     free(x->play);
     return nil;
   }
+  x->micPath = micPath;
   atomic_store_explicit(&gSession, (__bridge_retained void*)x, memory_order_release);
   _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
   dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), 200 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);

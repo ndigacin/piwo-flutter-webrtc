@@ -1381,6 +1381,38 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
     });
   } else if ([@"piwoRecorderStatus" isEqualToString:call.method]) {
     result([PiwoLiveRecorder.shared status]);
+  } else if ([@"piwoRecorderRotate" isEqualToString:call.method]) {
+    // v1.8.0-pv2.3 (off the main thread: the finished files are closed)
+    NSDictionary* argsMap = call.arguments;
+    NSString* mic = argsMap[@"mic"];
+    NSString* others = argsMap[@"others"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSString* err = nil;
+      NSDictionary* closed = [PiwoLiveRecorder.shared rotateMic:mic others:others error:&err];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (closed) result(closed);
+        else result([FlutterError errorWithCode:@"piwoRecorderRotate" message:err ?: @"failed" details:nil]);
+      });
+    });
+  } else if ([@"piwoFreeBytes" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    NSString* path = [argsMap[@"path"] isKindOfClass:[NSString class]] ? argsMap[@"path"] : NSHomeDirectory();
+    result(@([PiwoLiveRecorder freeBytesAt:path]));
+  } else if ([@"piwoAudioState" isEqualToString:call.method]) {
+    // v1.8.0-pv2.3 (diagnostics): the volume and where the sound goes — no sound, no names
+    AVAudioSession* s = [AVAudioSession sharedInstance];
+    NSMutableArray* outs = [NSMutableArray array];
+    for (AVAudioSessionPortDescription* p in s.currentRoute.outputs) [outs addObject:p.portType ?: @""];
+    NSMutableArray* ins = [NSMutableArray array];
+    for (AVAudioSessionPortDescription* p in s.currentRoute.inputs) [ins addObject:p.portType ?: @""];
+    result(@{
+      @"volume" : @(s.outputVolume),
+      @"category" : s.category ?: @"",
+      @"mode" : s.mode ?: @"",
+      @"options" : @(s.categoryOptions),
+      @"outputs" : outs,
+      @"inputs" : ins,
+    });
   } else if ([@"piwoRecorderMute" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;
     [PiwoLiveRecorder.shared setMicMuted:[argsMap[@"muted"] boolValue]];

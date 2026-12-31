@@ -1,5 +1,6 @@
 package com.cloudwebrtc.webrtc.record;
 
+import android.os.StatFs;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -26,7 +27,7 @@ import java.util.Map;
  */
 public final class PiwoLiveRecorder {
   private static final String TAG = "PiwoLiveRecorder";
-  public static final int VERSION = 1;
+  public static final int VERSION = 2; // v1.8.0-pv2.3: rotate + free space
   public static final PiwoLiveRecorder I = new PiwoLiveRecorder();
 
   private volatile Session session;
@@ -63,6 +64,26 @@ public final class PiwoLiveRecorder {
     if (x == null) return idle();
     session = null; // no new samples go to it (one already being copied finishes into its own buffer)
     return x.end();
+  }
+
+  /** v1.8.0-pv2.3: the next piece — the current files are finished (header, disk) and [micPath] / [othersPath] begin,
+   *  with no sample lost between them. Answers the finished piece's figures. */
+  public synchronized Map<String, Object> rotate(String micPath, String othersPath) throws Exception {
+    final Session x = session;
+    if (x == null) throw new IllegalStateException("not recording");
+    return x.rotate(micPath, othersPath);
+  }
+
+  /** v1.8.0-pv2.3: free bytes where [path] (a file or folder) is; -1 when it can't be read. */
+  public static long freeBytes(String path) {
+    try {
+      File f = new File(path);
+      while (f != null && !f.exists()) f = f.getParentFile();
+      if (f == null) return -1;
+      return new StatFs(f.getPath()).getAvailableBytes();
+    } catch (Exception e) {
+      return -1;
+    }
   }
 
   public void setMicMuted(boolean muted) {
@@ -139,6 +160,7 @@ public final class PiwoLiveRecorder {
     long chunks, converted; // chunks written; of them, converted from another rate
     int lastInRate;
     double carry; // the fraction of an output sample carried to the next converted chunk
+    final java.util.ArrayList<long[]> gaps = new java.util.ArrayList<>(); // v1.8.0-pv2.3: [atMs, lenMs], first 30
 
     Wav(String path, long t0) throws Exception {
       final File file = new File(path);
@@ -169,7 +191,10 @@ public final class PiwoLiveRecorder {
       // where this chunk starts on the session's clock; more than 250 ms behind (no guest yet, a call, the phone busy) →
       // the missing time as silence. (A short delay of the audio thread is not a gap: nothing is added for it.)
       final long expected = (long) ((tNanos - t0) / 1e9 * rate) - out;
-      if (expected - frames > rate / 4) zeros(expected - frames);
+      if (expected - frames > rate / 4) {
+        if (gaps.size() < 30) gaps.add(new long[] {frames * 1000 / rate, (expected - frames) * 1000 / rate});
+        zeros(expected - frames);
+      }
       ensure(out * 2);
       for (int k = 0; k < out; k++) {
         short v = 0;
@@ -263,7 +288,7 @@ public final class PiwoLiveRecorder {
 
   final class Session {
     final Ring mic = new Ring(), play = new Ring();
-    final String micPath, othersPath;
+    String micPath, othersPath;
     volatile boolean micMuted;
     volatile boolean running;
     Wav micWav, playWav;
@@ -323,6 +348,26 @@ public final class PiwoLiveRecorder {
       }
     }
 
+    /** The next piece (see PiwoLiveRecorder.rotate). Runs under the writer's own lock: never in the middle of a write. */
+    synchronized Map<String, Object> rotate(String newMic, String newOthers) throws Exception {
+      drain(mic, micWav);
+      drain(play, playWav);
+      final Map<String, Object> m = new HashMap<>();
+      m.put("version", VERSION);
+      m.put("micFrames", micWav.frames);
+      m.put("othersFrames", playWav.frames);
+      m.put("micRate", micWav.rate);
+      m.put("othersRate", playWav.rate);
+      final Wav oldMic = micWav, oldPlay = playWav;
+      final long t = SystemClock.elapsedRealtimeNanos();
+      final Wav nextMic = new Wav(newMic, t), nextPlay = new Wav(newOthers, t);
+      micWav = nextMic;
+      playWav = nextPlay;
+      oldMic.close();
+      oldPlay.close();
+      return m;
+    }
+
     Map<String, Object> end() {
       running = false;
       try {
@@ -340,6 +385,12 @@ public final class PiwoLiveRecorder {
       return m;
     }
 
+    private java.util.List<java.util.List<Long>> gapList(java.util.List<long[]> g) {
+      final java.util.List<java.util.List<Long>> out = new java.util.ArrayList<>();
+      for (long[] x : g) out.add(java.util.Arrays.asList(x[0], x[1]));
+      return out;
+    }
+
     Map<String, Object> stats(boolean active) {
       final Map<String, Object> m = new HashMap<>();
       m.put("version", VERSION);
@@ -353,10 +404,13 @@ public final class PiwoLiveRecorder {
       m.put("othersConverted", playWav == null ? 0 : playWav.converted);
       m.put("othersChunks", playWav == null ? 0 : playWav.chunks);
       m.put("othersInRate", playWav == null ? 0 : playWav.lastInRate);
+      if (micWav != null) m.put("micGaps", gapList(micWav.gaps));
+      if (playWav != null) m.put("othersGaps", gapList(playWav.gaps));
       m.put("micSamplesIn", mic.w);
       m.put("othersSamplesIn", play.w);
       m.put("dropped", mic.dropped + play.dropped);
       m.put("muted", micMuted);
+      m.put("freeBytes", freeBytes(micPath));
       if (error != null) m.put("error", error);
       return m;
     }
