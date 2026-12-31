@@ -17,6 +17,7 @@
 #import "FlutterRTCVideoPlatformViewController.h"
 #endif
 #import "AudioManager.h"
+#import "PiwoLiveRecorder.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <WebRTC/RTCFieldTrials.h>
@@ -323,6 +324,10 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
     _speakerOnButPreferBluetooth = NO;
     _eventChannel = eventChannel;
     _audioManager = AudioManager.sharedInstance;
+    // Piwo (2026-12-30, live update 7): the live recorder's two listen-only taps, attached ONCE here, before any live
+    // runs, as processors of the adapters the factory already uses (they read the sound; nothing played or sent changes)
+    [_audioManager.capturePostProcessingAdapter addProcessing:PiwoLiveRecorder.shared.micTap];
+    [_audioManager.renderPreProcessingAdapter addProcessing:PiwoLiveRecorder.shared.playTap];
 
 #if TARGET_OS_IPHONE
     _preferredInput = AVAudioSessionPortHeadphones;
@@ -1353,6 +1358,32 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
       RTCAudioTrack* audioTrack = ((LocalAudioTrack*)track).audioTrack;
       audioTrack.isEnabled = !mute.boolValue;
     }
+    result(nil);
+  }
+  // Piwo (2026-12-30, live update 7): the live recorder (PiwoLiveRecorder.m)
+  else if ([@"piwoRecorderStart" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    NSString* err = nil;
+    NSDictionary* stats = [PiwoLiveRecorder.shared startMic:argsMap[@"mic"]
+                                                     others:argsMap[@"others"]
+                                                      muted:[argsMap[@"muted"] boolValue]
+                                                      error:&err];
+    if (stats) {
+      result(stats);
+    } else {
+      result([FlutterError errorWithCode:@"piwoRecorderStart" message:err ?: @"failed" details:nil]);
+    }
+  } else if ([@"piwoRecorderStop" isEqualToString:call.method]) {
+    // (off the main thread: the last writes and the files' closing may take a moment)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      NSDictionary* stats = [PiwoLiveRecorder.shared stop];
+      dispatch_async(dispatch_get_main_queue(), ^{ result(stats); });
+    });
+  } else if ([@"piwoRecorderStatus" isEqualToString:call.method]) {
+    result([PiwoLiveRecorder.shared status]);
+  } else if ([@"piwoRecorderMute" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    [PiwoLiveRecorder.shared setMicMuted:[argsMap[@"muted"] boolValue]];
     result(nil);
   }
 #if TARGET_OS_IPHONE

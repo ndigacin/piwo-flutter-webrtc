@@ -357,6 +357,11 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
 
     recordSamplesReadyCallbackAdapter.addCallback(getUserMediaImpl.inputSamplesInterceptor);
 
+    // Piwo (2026-12-30, live update 7): the live recorder's two listen-only taps, attached ONCE here — before any audio
+    // runs — and never added or removed afterwards (PiwoLiveRecorder copies the samples; nothing sent or played changes).
+    recordSamplesReadyCallbackAdapter.addCallback(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.micTap);
+    playbackSamplesReadyCallbackAdapter.addCallback(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.playTap);
+
     recordSamplesReadyCallbackAdapter.addCallback(new JavaAudioDeviceModule.SamplesReadyCallback() {
       @Override
       public void onWebRtcAudioRecordSamplesReady(JavaAudioDeviceModule.AudioSamples audioSamples) {
@@ -908,6 +913,36 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         AudioSwitchManager.instance.setMicrophoneMute(mute);
         result.success(null);
         break;
+      // Piwo (2026-12-30, live update 7): the live recorder (record/PiwoLiveRecorder.java)
+      case "piwoRecorderStart": {
+        try {
+          String micPath = call.argument("mic");
+          String othersPath = call.argument("others");
+          Boolean muted = call.argument("muted");
+          result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.start(micPath, othersPath, muted != null && muted));
+        } catch (Exception e) {
+          result.error("piwoRecorderStart", String.valueOf(e), null);
+        }
+        break;
+      }
+      case "piwoRecorderStop":
+        // (off the main thread: the last writes and the file's closing may take a moment)
+        new Thread(new Runnable() {
+          @Override
+          public void run() {
+            result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.stop());
+          }
+        }, "PiwoLiveRecorderStop").start();
+        break;
+      case "piwoRecorderStatus":
+        result.success(com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.status());
+        break;
+      case "piwoRecorderMute": {
+        Boolean muted = call.argument("muted");
+        com.cloudwebrtc.webrtc.record.PiwoLiveRecorder.I.setMicMuted(muted != null && muted);
+        result.success(null);
+        break;
+      }
       case "selectAudioInput":
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.LOLLIPOP_MR1) {
           String deviceId = call.argument("deviceId");
