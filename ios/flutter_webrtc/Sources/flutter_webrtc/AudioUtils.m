@@ -120,6 +120,13 @@
                                       AVAudioSessionCategoryOptionDefaultToSpeaker
                                 error:&error];
 
+  // Piwo v1.8.0-pv2.4: the same options stay WebRTC's own (see setAppleAudioConfiguration)
+  config.categoryOptions = AVAudioSessionCategoryOptionAllowAirPlay |
+                           AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+                           AVAudioSessionCategoryOptionAllowBluetooth |
+                           AVAudioSessionCategoryOptionDefaultToSpeaker;
+  [RTCAudioSessionConfiguration setWebRTCConfiguration:config];
+
   success = [session overrideOutputAudioPort:kAudioSessionOverrideAudioRoute_None
                                         error:&error];
   if (!success)
@@ -226,6 +233,11 @@
     config.mode = [AudioUtils audioSessionModeFromString:appleAudioMode];
     [session setMode:config.mode error:nil];
   }
+
+  // Piwo v1.8.0-pv2.4 (Nic, build 180: the iPhone on stage played through the earpiece, category options 0):
+  // WebRTC applies ITS OWN configuration again whenever its audio engine starts (the microphone opening on stage).
+  // That configuration is now this one, so the options asked for here are not lost at that moment.
+  [RTCAudioSessionConfiguration setWebRTCConfiguration:config];
 
   [session unlockForConfiguration];
 

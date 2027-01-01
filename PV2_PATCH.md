@@ -33,9 +33,17 @@ audio lives: a **listen-only recorder** (tag `v1.8.0-pv2.1`). Nothing else diffe
   gives the old one back. `piwoAudioState` (Android + iPhone, diagnostics only): volumes, mode, speaker / Bluetooth,
   output devices (iPhone: outputVolume, category, mode, options, route ports).
 
+- `v1.8.0-pv2.4` (2027-01-01, Nic's test of build 180: the iPhone on stage played through the EARPIECE — measured
+  outputs [Receiver], PlayAndRecord, VoiceChat, options 0): iPhone only, `AudioUtils.m` —
+  `setAppleAudioConfiguration` and `setSpeakerphoneOnButPreferBluetooth` now also make the configuration WebRTC's own
+  (`[RTCAudioSessionConfiguration setWebRTCConfiguration:]`), so WebRTC does not put its default back when its audio
+  engine starts (the microphone opening). Probable cause, not measured. Android: nothing.
+
 ## What it never does
-It does not change the audio session, the audio module's settings, what is sent, what is played, or the delay
-(the one exception, asked by Nic 2026-12-31: `piwoCallVolume` changes the phone's call VOLUME on stage, nothing else).
+The RECORDER does not change the audio session, the audio module's settings, what is sent, what is played, or the
+delay. Two things outside the recorder do, both asked by Nic: `piwoCallVolume` changes the phone's call VOLUME on
+stage (Android, 2026-12-31), and since pv2.4 the iPhone's audio configuration asked for by the app is also kept as
+WebRTC's own (2027-01-01: the loudspeaker on stage instead of the earpiece).
 
 ## The way back
 In the app's dependencies: `flutter_webrtc: 1.8.0` instead of this repository. Piwo's app then hides Record by itself.
